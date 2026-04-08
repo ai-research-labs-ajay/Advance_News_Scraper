@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.pyo
+.env
+.venv/
+venv/
+*.db
+market_news.json
+twscrape_accounts.db
+.DS_Store

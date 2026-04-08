@@ -1,0 +1,9 @@
+mcp>=1.2.0
+feedparser>=6.0.10
+requests>=2.31.0
+beautifulsoup4>=4.12.0
+vaderSentiment>=3.3.2
+lxml>=4.9.0
+twscrape>=0.17.0
+uvicorn>=0.27.0
+starlette>=0.35.0
