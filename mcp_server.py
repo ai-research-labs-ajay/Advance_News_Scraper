@@ -1,14 +1,17 @@
 """
 Advanced News & Scraper MCP Server
 ===================================
-50+ tools for news aggregation, web scraping, sentiment analysis,
-and market intelligence. Deployable to Render via streamable HTTP transport.
+53 tools for news aggregation, web scraping, sentiment analysis,
+and market intelligence. Real-time via SSE transport with 48-hour
+rolling window filter. Deployable to Render.
 """
 import os
 import json
 import time
 import re
-from datetime import datetime, timedelta
+import threading
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Optional, List, Dict, Any
 from urllib.parse import urlparse, quote_plus
 
@@ -102,22 +105,124 @@ def _fetch_html(url: str) -> str:
 def _ok(data: Any) -> str:
     return json.dumps(data, default=str, ensure_ascii=False, indent=2)
 
+# -------------------------------------------------------------------
+# 48-hour window filter + real-time cache
+# -------------------------------------------------------------------
+WINDOW_HOURS = 48
+_live_cache: Dict[str, Any] = {"news": [], "updated": 0, "lock": threading.Lock()}
+
+def _parse_any_date(s: str) -> Optional[datetime]:
+    """Parse RSS / ISO / common date strings to UTC datetime."""
+    if not s:
+        return None
+    try:
+        d = parsedate_to_datetime(s)
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=timezone.utc)
+        return d.astimezone(timezone.utc)
+    except Exception:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%SZ"):
+        try:
+            return datetime.strptime(s[:19], fmt).replace(tzinfo=timezone.utc)
+        except Exception:
+            continue
+    return None
+
+def _within_window(item: Dict, hours: int = WINDOW_HOURS) -> bool:
+    """Keep items published within the last N hours; items without dates kept."""
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+    d = _parse_any_date(item.get("published") or item.get("timestamp", ""))
+    if d is None:
+        return True  # unknown date → include (fresh scrape)
+    return d >= cutoff
+
+def _filter_window(items: List[Dict], hours: int = WINDOW_HOURS) -> List[Dict]:
+    return [i for i in items if _within_window(i, hours)]
+
+def _refresh_live_cache(force: bool = False) -> List[Dict]:
+    """Refresh cached news if older than 60s. Thread-safe."""
+    now = time.time()
+    with _live_cache["lock"]:
+        if not force and _live_cache["news"] and (now - _live_cache["updated"]) < 60:
+            return _live_cache["news"]
+        try:
+            fresh = fetch_news()
+            fresh = _filter_window(fresh, WINDOW_HOURS)
+            fresh.sort(key=lambda x: x.get("score", 0), reverse=True)
+            _live_cache["news"] = fresh
+            _live_cache["updated"] = now
+        except Exception as e:
+            print(f"[live cache] refresh error: {e}")
+        return _live_cache["news"]
+
+def _background_refresher():
+    """Background thread: refresh news cache every 60 seconds for real-time delivery."""
+    while True:
+        try:
+            _refresh_live_cache(force=True)
+            print(f"[live cache] refreshed: {len(_live_cache['news'])} items @ {datetime.now()}")
+        except Exception as e:
+            print(f"[live cache] bg error: {e}")
+        time.sleep(60)
+
 # ===================================================================
 # TOOL GROUP 1 — Core News Aggregators (10)
 # ===================================================================
 @mcp.tool()
-def get_all_news(limit: int = 50) -> str:
-    """Aggregate news from ALL configured sources (Moneycontrol, Reuters, Twitter, RSS feeds). Returns ranked items with sentiment & impact scores."""
-    news = fetch_news()
+def get_all_news(limit: int = 50, hours: int = 48) -> str:
+    """Aggregate REAL-TIME news from ALL sources within the last N hours (default 48).
+    Uses 60-second refreshing cache. Returns ranked items with sentiment & impact."""
+    news = _filter_window(_refresh_live_cache(), hours)
     news.sort(key=lambda x: x.get("score", 0), reverse=True)
-    return _ok(news[:limit])
+    return _ok({
+        "window_hours": hours,
+        "total": len(news),
+        "last_refresh": datetime.fromtimestamp(_live_cache["updated"]).isoformat(),
+        "items": news[:limit],
+    })
 
 @mcp.tool()
 def get_high_impact_news(hours: int = 48, limit: int = 30) -> str:
-    """Return ONLY high/critical impact market-moving news from the last N hours."""
-    news = fetch_news()
+    """Return ONLY high/critical impact market-moving news from the last N hours (default 48)."""
+    news = _filter_window(_refresh_live_cache(), hours)
     filtered = [n for n in news if n.get("impact") in ("HIGH", "CRITICAL")]
-    return _ok(filtered[:limit])
+    return _ok({
+        "window_hours": hours,
+        "count": len(filtered),
+        "items": filtered[:limit],
+    })
+
+@mcp.tool()
+def get_realtime_news(hours: int = 48, force_refresh: bool = False) -> str:
+    """Get freshest news with optional force refresh. Streams from 60s live cache.
+    Returns items within the last N hours (default 48)."""
+    news = _refresh_live_cache(force=force_refresh)
+    news = _filter_window(news, hours)
+    return _ok({
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "window_hours": hours,
+        "total": len(news),
+        "cache_age_seconds": int(time.time() - _live_cache["updated"]),
+        "items": news,
+    })
+
+@mcp.tool()
+def get_live_feed_delta(since_seconds: int = 300) -> str:
+    """Get news items added/seen in the last N seconds — for polling/SSE clients
+    that want only new items since their last fetch."""
+    news = _refresh_live_cache()
+    cutoff = datetime.now(timezone.utc) - timedelta(seconds=since_seconds)
+    delta = []
+    for n in news:
+        ts = _parse_any_date(n.get("timestamp", ""))
+        if ts and ts >= cutoff:
+            delta.append(n)
+    return _ok({
+        "since_seconds": since_seconds,
+        "new_items": len(delta),
+        "items": delta,
+    })
 
 @mcp.tool()
 def get_india_market_news(limit: int = 30) -> str:
@@ -590,7 +695,19 @@ def clear_news_cache() -> str:
 # ===================================================================
 if __name__ == "__main__":
     port = int(os.getenv("PORT", "8000"))
-    # Streamable HTTP transport for remote deployment (Render, Fly, etc.)
     mcp.settings.host = "0.0.0.0"
     mcp.settings.port = port
-    mcp.run(transport="streamable-http")
+
+    # Start background refresher thread — keeps 48-hour news cache fresh every 60s
+    t = threading.Thread(target=_background_refresher, daemon=True)
+    t.start()
+    print(f"[startup] background news refresher started (60s interval, 48h window)")
+
+    # Prime the cache once before accepting connections
+    _refresh_live_cache(force=True)
+    print(f"[startup] initial cache: {len(_live_cache['news'])} items")
+
+    # SSE transport — Server-Sent Events for real-time streaming
+    # Endpoint: /sse  (SSE handshake)  and  /messages/  (message POST)
+    print(f"[startup] SSE MCP server listening on 0.0.0.0:{port}/sse")
+    mcp.run(transport="sse")
